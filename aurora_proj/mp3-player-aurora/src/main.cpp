@@ -3,6 +3,12 @@
 #include <QQmlContext>
 #include "audiocontroller.h"
 
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#include "secrets.h.example"
+#endif
+
 int main(int argc, char *argv[])
 {
     QScopedPointer<QGuiApplication> application(Aurora::Application::application(argc, argv));
@@ -12,8 +18,14 @@ int main(int argc, char *argv[])
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
 
     AudioController audioController;
-    // Пока брокера нет — строку с подключением можно закомментировать:
-    // audioController.connectToBroker("192.168.1.100", 1883);
+    // Подключение к облачному MQTT брокеру EMQX Cloud по данным из secrets.h
+    audioController.connectToBroker(
+        QStringLiteral(SECRET_MQTT_BROKER),
+        SECRET_MQTT_PORT,
+        QStringLiteral(SECRET_MQTT_USER),
+        QStringLiteral(SECRET_MQTT_PASS),
+        SECRET_MQTT_USE_SSL
+    );
 
     view->rootContext()->setContextProperty("audioController", &audioController);
 

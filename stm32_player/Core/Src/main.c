@@ -83,9 +83,32 @@ uint8_t uart1_rx_buffer[UART_RX_BUFFER_SIZE];
 uint8_t uart1_rx_byte;
 int uart1_rx_index = 0;
 
-//общий буфер
-volatile bool g_command_ready = false;
-char g_command_buffer[UART_RX_BUFFER_SIZE];
+// Очередь команд (кольцевой буфер), чтобы исключить потерю команд при быстрой отправке
+#define CMD_QUEUE_SIZE 8
+static char g_cmd_queue[CMD_QUEUE_SIZE][UART_RX_BUFFER_SIZE];
+static volatile uint8_t g_cmd_head = 0;
+static volatile uint8_t g_cmd_tail = 0;
+
+static inline bool CmdQueue_Push(const char* cmd) {
+    uint8_t next = (g_cmd_head + 1) % CMD_QUEUE_SIZE;
+    if (next != g_cmd_tail) {
+        strncpy(g_cmd_queue[g_cmd_head], cmd, UART_RX_BUFFER_SIZE - 1);
+        g_cmd_queue[g_cmd_head][UART_RX_BUFFER_SIZE - 1] = '\0';
+        g_cmd_head = next;
+        return true;
+    }
+    return false;
+}
+
+static inline bool CmdQueue_Pop(char* out_cmd) {
+    if (g_cmd_head != g_cmd_tail) {
+        strncpy(out_cmd, g_cmd_queue[g_cmd_tail], UART_RX_BUFFER_SIZE - 1);
+        out_cmd[UART_RX_BUFFER_SIZE - 1] = '\0';
+        g_cmd_tail = (g_cmd_tail + 1) % CMD_QUEUE_SIZE;
+        return true;
+    }
+    return false;
+}
 
 
 /* USER CODE END PV */
@@ -180,10 +203,10 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-	  if (g_command_ready)
+	  char cmd_to_exec[UART_RX_BUFFER_SIZE];
+	  if (CmdQueue_Pop(cmd_to_exec))
 	  {
-		   g_command_ready = false;
-		   Player_ExecuteCommand(g_command_buffer);
+		   Player_ExecuteCommand(cmd_to_exec);
       }
 	  Player_Process();
 	  Button_Process();
@@ -473,43 +496,37 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
 
 	//прием команд от пк
     if (huart->Instance == USART2) {
-    	if (!g_command_ready) {
-			if (uart_rx_byte == '\r' || uart_rx_byte == '\n') {
-				if (uart_rx_index > 0) {
-					uart_rx_buffer[uart_rx_index] = '\0';
-					strcpy(g_command_buffer, (char*)uart_rx_buffer);
-					g_command_ready = true;
-					uart_rx_index = 0;
-				}
-			} else if (uart_rx_byte == '\b' || uart_rx_byte == 0x7F) {
-				// Обработка Backspace для PuTTY
-				if (uart_rx_index > 0) {
-					uart_rx_index--;
-				}
-			} else if (uart_rx_index < UART_RX_BUFFER_SIZE - 1) {
-				uart_rx_buffer[uart_rx_index++] = uart_rx_byte;
+		if (uart_rx_byte == '\r' || uart_rx_byte == '\n') {
+			if (uart_rx_index > 0) {
+				uart_rx_buffer[uart_rx_index] = '\0';
+				CmdQueue_Push((char*)uart_rx_buffer);
+				uart_rx_index = 0;
 			}
-    	}
+		} else if (uart_rx_byte == '\b' || uart_rx_byte == 0x7F) {
+			// Обработка Backspace для PuTTY
+			if (uart_rx_index > 0) {
+				uart_rx_index--;
+			}
+		} else if (uart_rx_index < UART_RX_BUFFER_SIZE - 1) {
+			uart_rx_buffer[uart_rx_index++] = uart_rx_byte;
+		}
         HAL_UART_Receive_IT(&huart2, &uart_rx_byte, 1);
     }
 
     //прием команд от esp32
     else if (huart->Instance == USART1) {
-		if (!g_command_ready) {
-			if (uart1_rx_byte == '\r' || uart1_rx_byte == '\n') {
-				if (uart1_rx_index > 0) {
-					uart1_rx_buffer[uart1_rx_index] = '\0';
-					strcpy(g_command_buffer, (char*)uart1_rx_buffer);
-					g_command_ready = true;
-					uart1_rx_index = 0;
-				}
-			} else if (uart1_rx_byte == '\b' || uart1_rx_byte == 0x7F) {
-				if (uart1_rx_index > 0) {
-					uart1_rx_index--;
-				}
-			} else if (uart1_rx_index < UART_RX_BUFFER_SIZE - 1) {
-				uart1_rx_buffer[uart1_rx_index++] = uart1_rx_byte;
+		if (uart1_rx_byte == '\r' || uart1_rx_byte == '\n') {
+			if (uart1_rx_index > 0) {
+				uart1_rx_buffer[uart1_rx_index] = '\0';
+				CmdQueue_Push((char*)uart1_rx_buffer);
+				uart1_rx_index = 0;
 			}
+		} else if (uart1_rx_byte == '\b' || uart1_rx_byte == 0x7F) {
+			if (uart1_rx_index > 0) {
+				uart1_rx_index--;
+			}
+		} else if (uart1_rx_index < UART_RX_BUFFER_SIZE - 1) {
+			uart1_rx_buffer[uart1_rx_index++] = uart1_rx_byte;
 		}
 		// Перезапускаем прием следующего байта от ESP32
 		HAL_UART_Receive_IT(&huart1, &uart1_rx_byte, 1);

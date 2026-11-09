@@ -38,7 +38,7 @@ set(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/share/${PROJECT_NAME}/lib")
 # Настройки сборки qmqtt
 set(qmqtt_SHARED OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-set(qmqtt_SSL OFF CACHE BOOL "" FORCE)
+set(qmqtt_SSL ON CACHE BOOL "" FORCE)
 set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(libs/qmqtt EXCLUDE_FROM_ALL)

@@ -10,6 +10,7 @@
 #define AUDIO_BUFFER_SIZE  32768
 extern I2S_HandleTypeDef hi2s2;
 extern SPI_HandleTypeDef hspi1;
+extern UART_HandleTypeDef huart1;
 //extern const Decoder wav_decoder;
 
 
@@ -27,29 +28,183 @@ static uint8_t current_volume = 50; // Громкость по умолчани�
 
 static const Decoder* current_decoder = NULL;
 
+static void Player_HaltPlayback(void);
+
 // --- Переменные для Hot-Swap ---
 extern FATFS fs; // из main.c
 static bool sd_is_mounted = true;
 static uint32_t last_sd_check = 0;
 
+void Player_SendTelemetry(const char* str) {
+    if (!str) return;
+    HAL_UART_Transmit(&huart1, (uint8_t*)str, strlen(str), 150);
+}
+
+bool Player_IsPlaying(void) {
+    return is_playing;
+}
+
+bool Player_IsPaused(void) {
+    return is_paused;
+}
+
+int Player_GetCurrentTrack(void) {
+    return current_track;
+}
+
+uint8_t Player_GetVolume(void) {
+    return current_volume;
+}
+
+void Player_SetVolume(uint8_t vol_percent) {
+    if (vol_percent > 100) vol_percent = 100;
+    current_volume = vol_percent;
+    LOG_Printf("Volume set to: %d%%\r\n", current_volume);
+    Player_NotifyStatus();
+}
+
+uint32_t Player_GetPositionSec(void) {
+    if (current_decoder && current_decoder->get_pos_sec) {
+        return current_decoder->get_pos_sec();
+    }
+    return 0;
+}
+
+void Player_NotifyStatus(void) {
+    char buf[256];
+    const char* state_str = "STOPPED";
+    if (is_playing) {
+        state_str = is_paused ? "PAUSED" : "PLAYING";
+    }
+
+    uint32_t pos = Player_GetPositionSec();
+    uint32_t dur = 0;
+    const char* title = "";
+    const char* artist = "";
+
+    if (current_track >= 0 && current_track < song_count) {
+        dur = playlist[current_track].duration_sec;
+        title = playlist[current_track].title;
+        artist = playlist[current_track].artist;
+    }
+
+    snprintf(buf, sizeof(buf), "#STATUS:%s|id=%d|pos=%lu|dur=%lu|vol=%u|%s|%s\r\n",
+             state_str, current_track, (unsigned long)pos, (unsigned long)dur,
+             (unsigned int)current_volume, artist, title);
+    Player_SendTelemetry(buf);
+}
+
+void Player_SendTrackList(void) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "#LIST_START:%d\r\n", song_count);
+    Player_SendTelemetry(buf);
+    HAL_Delay(5);
+
+    for (int i = 0; i < song_count; i++) {
+        snprintf(buf, sizeof(buf), "#TRK:%d|%s|%s|%s|%lu\r\n",
+                 i,
+                 playlist[i].name,
+                 playlist[i].artist,
+                 playlist[i].title,
+                 (unsigned long)playlist[i].duration_sec);
+        Player_SendTelemetry(buf);
+        HAL_Delay(5);
+    }
+
+    Player_SendTelemetry("#LIST_END\r\n");
+}
+
+void Player_SendHeartbeat(void) {
+    char buf[64];
+    uint32_t pos = Player_GetPositionSec();
+    snprintf(buf, sizeof(buf), "#TIME:%lu\r\n", (unsigned long)pos);
+    Player_SendTelemetry(buf);
+}
+
 void Player_Init(void) {
     song_count = 0;
     LOG_Printf("\r\n[Player] Scanning SD card for audio files...\r\n");
 
-    
     DIR dir;
     FILINFO fno;
-    if (f_findfirst(&dir, &fno, "", "*.wav") == FR_OK){
+    if (f_findfirst(&dir, &fno, "", "*.wav") == FR_OK) {
         while (fno.fname[0]) {
             if (!(fno.fattrib & AM_DIR) && (song_count < MAX_SONGS)) {
-                strcpy(playlist[song_count].name, fno.fname);
+                strncpy(playlist[song_count].name, fno.fname, sizeof(playlist[song_count].name) - 1);
+                playlist[song_count].name[sizeof(playlist[song_count].name) - 1] = '\0';
+
+                // Извлекаем название трека из имени файла (без .wav)
+                strncpy(playlist[song_count].title, fno.fname, sizeof(playlist[song_count].title) - 1);
+                playlist[song_count].title[sizeof(playlist[song_count].title) - 1] = '\0';
+                char* dot = strrchr(playlist[song_count].title, '.');
+                if (dot) *dot = '\0';
+
+                // Пытаемся красиво разделить автора и название: сначала " - ", затем "-", затем "_"
+                char* sep = strstr(playlist[song_count].title, " - ");
+                int skip_len = 3;
+                if (!sep) {
+                    sep = strchr(playlist[song_count].title, '-');
+                    skip_len = 1;
+                }
+                if (!sep) {
+                    sep = strchr(playlist[song_count].title, '_');
+                    skip_len = 1;
+                }
+
+                if (sep && sep != playlist[song_count].title) {
+                    *sep = '\0';
+                    strncpy(playlist[song_count].artist, playlist[song_count].title, sizeof(playlist[song_count].artist) - 1);
+                    playlist[song_count].artist[sizeof(playlist[song_count].artist) - 1] = '\0';
+
+                    char temp_title[sizeof(playlist[song_count].title)];
+                    strncpy(temp_title, sep + skip_len, sizeof(temp_title) - 1);
+                    temp_title[sizeof(temp_title) - 1] = '\0';
+                    strncpy(playlist[song_count].title, temp_title, sizeof(playlist[song_count].title) - 1);
+                } else {
+                    strncpy(playlist[song_count].artist, "Unknown", sizeof(playlist[song_count].artist) - 1);
+                }
+                playlist[song_count].title[sizeof(playlist[song_count].title) - 1] = '\0';
+                playlist[song_count].artist[sizeof(playlist[song_count].artist) - 1] = '\0';
+
+                // Расчет длительности из размера файла fno.fsize (для 44.1kHz 16-bit stereo = 176400 байт/сек)
+                if (fno.fsize > 44) {
+                    playlist[song_count].duration_sec = (uint32_t)((fno.fsize - 44) / 176400);
+                } else {
+                    playlist[song_count].duration_sec = 0;
+                }
+
                 song_count++;
             }
             if (f_findnext(&dir, &fno) != FR_OK || fno.fname[0] == 0) break;
         }
         f_closedir(&dir);
+
+        // Читаем реальные теги (Artist, Title, точную длительность) из каждого файла
+        for (int i = 0; i < song_count; i++) {
+            FIL f;
+            if (f_open(&f, playlist[i].name, FA_READ) == FR_OK) {
+                AudioInfo info;
+                memset(&info, 0, sizeof(info));
+                if (wav_read_info(&f, &info, playlist[i].name) == 0) {
+                    if (info.artist[0] != '\0') {
+                        strncpy(playlist[i].artist, info.artist, sizeof(playlist[i].artist) - 1);
+                        playlist[i].artist[sizeof(playlist[i].artist) - 1] = '\0';
+                    }
+                    if (info.title[0] != '\0') {
+                        strncpy(playlist[i].title, info.title, sizeof(playlist[i].title) - 1);
+                        playlist[i].title[sizeof(playlist[i].title) - 1] = '\0';
+                    }
+                    if (info.duration_sec > 0) {
+                        playlist[i].duration_sec = info.duration_sec;
+                    }
+                }
+                f_close(&f);
+            }
+        }
     }
     LOG_Printf("[Player] Scan complete. Found %d tracks.\r\n", song_count);
+    Player_SendTrackList();
+    Player_NotifyStatus();
 }
 
 void Player_GetDiskInfo(void) {
@@ -96,13 +251,28 @@ static void ApplyVolume(uint8_t* buffer, uint32_t bytes, uint8_t volume_percent)
     }
 }
 
+static void Player_HaltPlayback(void) {
+    if (is_playing) {
+        HAL_I2S_DMAStop(&hi2s2); // Остановить DMA
+        is_playing = false;
+    }
+
+    if (current_decoder) {
+        current_decoder->close(); // Закрыть файл внутри декодера
+        current_decoder = NULL;
+    }
+
+    // На всякий случай закрываем файл fatfs
+    f_close(&current_file);
+}
+
 int Player_Play(int track_index) {
     if (track_index < 0 || track_index >= song_count) {
         LOG_Printf("[Player] Error: Invalid track number %d.\r\n", track_index);
         return -1;
     }
 
-    Player_Stop();
+    Player_HaltPlayback();
 
     current_track = track_index;
     const char* filename = playlist[current_track].name;
@@ -141,6 +311,19 @@ int Player_Play(int track_index) {
         return -1;
     }
 
+    // Если в файле есть валидные теги из RIFF INFO, обновляем их
+    if (info.title[0] != '\0') {
+        strncpy(playlist[current_track].title, info.title, sizeof(playlist[current_track].title) - 1);
+        playlist[current_track].title[sizeof(playlist[current_track].title) - 1] = '\0';
+    }
+    if (info.artist[0] != '\0') {
+        strncpy(playlist[current_track].artist, info.artist, sizeof(playlist[current_track].artist) - 1);
+        playlist[current_track].artist[sizeof(playlist[current_track].artist) - 1] = '\0';
+    }
+    if (info.duration_sec > 0) {
+        playlist[current_track].duration_sec = info.duration_sec;
+    }
+
     // Проверка частоты (важно, так как PLL настроен жестко)
     if (info.sample_rate != 44100) {
         LOG_Printf("[Player] Warning: File sample rate is %lu Hz (Expected 44100). Speed may vary.\r\n", info.sample_rate);
@@ -173,6 +356,7 @@ int Player_Play(int track_index) {
     refill_half = false;
     refill_full = false;
     LOG_Printf("[Player] Playback started.\r\n");
+    Player_NotifyStatus();
 
     return 0;
 }
@@ -183,25 +367,38 @@ void Player_ExecuteCommand(const char* cmd) {
 
     if (strcmp(cmd, "help") == 0) {
         LOG_Printf("Available commands:\r\n");
-        LOG_Printf("  help   - Show this message\r\n");
-        LOG_Printf("  info   - Show disk info\r\n");
-        LOG_Printf("  list   - List all tracks\r\n");
-        LOG_Printf("  play X - Select track number X (e.g., 'play 0')\r\n");
-        LOG_Printf("  next   - Play next track\r\n");
-        LOG_Printf("  prev   - Play previous track\r\n");
-        LOG_Printf("  pp     - Pause/Play playback\r\n");
-        LOG_Printf("  vol X  - Set volume to X% (e.g., 'vol 50')\r\n");
+        LOG_Printf("  help       - Show this message\r\n");
+        LOG_Printf("  info       - Show disk info\r\n");
+        LOG_Printf("  list       - List all tracks\r\n");
+        LOG_Printf("  play X     - Select track number X (e.g., 'play 0')\r\n");
+        LOG_Printf("  next       - Play next track\r\n");
+        LOG_Printf("  prev       - Play previous track\r\n");
+        LOG_Printf("  pp         - Pause/Play playback\r\n");
+        LOG_Printf("  pause      - Pause playback\r\n");
+        LOG_Printf("  resume     - Resume playback\r\n");
+        LOG_Printf("  vol X      - Set volume to X% (e.g., 'vol 50')\r\n");
+        LOG_Printf("  seek X     - Seek to position X seconds\r\n");
+        LOG_Printf("  get_status - Send current status to ESP32\r\n");
+        LOG_Printf("  get_list   - Send tracklist to ESP32\r\n");
     }
     else if (strcmp(cmd, "info") == 0) {
         Player_GetDiskInfo();
     }
-    else if (strcmp(cmd, "list") == 0) {
+    else if (strcmp(cmd, "list") == 0 || strcmp(cmd, "get_list") == 0) {
         Player_ListFiles();
+        Player_SendTrackList();
+    }
+    else if (strcmp(cmd, "get_status") == 0 || strcmp(cmd, "status") == 0) {
+        Player_NotifyStatus();
     }
     else if (strncmp(cmd, "play ", 5) == 0) {
-
         int track_num = atoi(cmd + 5);
         Player_Play(track_num);
+    }
+    else if (strncmp(cmd, "seek ", 5) == 0) {
+        int seek_sec = atoi(cmd + 5);
+        if (seek_sec < 0) seek_sec = 0;
+        Player_Seek((uint32_t)seek_sec);
     }
     else if (strcmp(cmd, "next") == 0) {
         Player_Next();
@@ -211,15 +408,20 @@ void Player_ExecuteCommand(const char* cmd) {
     }
     else if (strncmp(cmd, "vol ", 4) == 0) {
         int vol = atoi(cmd + 4);
-
-        if (vol < 0) vol = 0;
-        if (vol > 100) vol = 100;
-
-        current_volume = vol;
-        LOG_Printf("Volume set to: %d%%\r\n", current_volume);
+        Player_SetVolume((uint8_t)vol);
     }
     else if (strcmp(cmd, "pp") == 0) {
         Player_TogglePause();
+    }
+    else if (strcmp(cmd, "pause") == 0) {
+        Player_Pause();
+    }
+    else if (strcmp(cmd, "resume") == 0) {
+        if (!is_playing && song_count > 0) {
+            Player_Play(current_track >= 0 ? current_track : 0);
+        } else if (is_paused) {
+            Player_TogglePause();
+        }
     }
     else {
         LOG_Printf("Unknown command. Type 'help' for a list of commands.\r\n");
@@ -230,24 +432,52 @@ void Player_ExecuteCommand(const char* cmd) {
 
 
 void Player_Stop(void) {
-    if (is_playing) {
-        HAL_I2S_DMAStop(&hi2s2); // Остановить DMA
-        is_playing = false;
-    }
-
-    if (current_decoder) {
-        current_decoder->close(); // Закрыть файл внутри декодера
-        current_decoder = NULL;
-    }
-
-    // На всякий случай закрываем файл fatfs
-    f_close(&current_file);
+    Player_HaltPlayback();
     current_track = -1;
     LOG_Printf("[Player] Stopped.\r\n");
+    Player_NotifyStatus();
+}
+
+
+void Player_Seek(uint32_t sec) {
+    if (!is_playing || current_decoder == NULL || current_decoder->seek == NULL) return;
+
+    HAL_I2S_DMAPause(&hi2s2);
+    if (current_decoder->seek(sec) == 0) {
+        uint32_t bytes_read = current_decoder->decode(audio_buffer, AUDIO_BUFFER_SIZE);
+        if (bytes_read < AUDIO_BUFFER_SIZE) {
+            memset(audio_buffer + bytes_read, 0, AUDIO_BUFFER_SIZE - bytes_read);
+        }
+        ApplyVolume(audio_buffer, AUDIO_BUFFER_SIZE, current_volume);
+        refill_half = false;
+        refill_full = false;
+    }
+    if (!is_paused) {
+        HAL_I2S_DMAResume(&hi2s2);
+    }
+    Player_NotifyStatus();
+}
+
+void Player_Pause(void) {
+    if (!is_playing || is_paused) return;
+    HAL_I2S_DMAPause(&hi2s2);
+    is_paused = true;
+    LOG_Printf("[Player] Paused.\r\n");
+    Player_NotifyStatus();
 }
 
 
 void Player_Process(void) {
+    static uint32_t last_hb_tick = 0;
+    uint32_t now_tick = HAL_GetTick();
+
+    if (is_playing && !is_paused) {
+        if (now_tick - last_hb_tick >= 5000) {
+            last_hb_tick = now_tick;
+            Player_SendHeartbeat();
+        }
+    }
+
     if (!is_playing || current_decoder == NULL) return;
 
     uint32_t bytes_read = 0;
@@ -310,6 +540,7 @@ void Player_TogglePause(void) {
         is_paused = false;
         LOG_Printf("[Player] Resumed.\r\n");
     }
+    Player_NotifyStatus();
 }
 
 void Player_Next(void) {
@@ -363,11 +594,13 @@ void Button_Process(void) {
                     // Обычное удержание -> Громкость ВВЕРХ
                     if (current_volume < 100) current_volume += 5;
                     LOG_Printf("Volume UP: %d%%\r\n", current_volume);
+                    Player_NotifyStatus();
                 }
                 else if (click_count == 1) {
                     // Клик + Удержание -> Громкость ВНИЗ
                     if (current_volume > 0) current_volume -= 5;
                     LOG_Printf("Volume DOWN: %d%%\r\n", current_volume);
+                    Player_NotifyStatus();
                 }
             }
         }
