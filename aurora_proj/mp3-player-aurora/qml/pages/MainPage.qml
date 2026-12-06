@@ -44,9 +44,58 @@ Page {
             if (!volumeSlider.down) volumeSlider.value = audioController.volume;
         }
 
+        onTrackListChanged: {
+            console.log("[QML] onTrackListChanged сработал");
+            syncLibraryWithController(audioController.trackList);
+        }
+
+        onTrackListReceived: {
+            console.log("[QML] onTrackListReceived сработал");
+            syncLibraryWithController(tracks);
+        }
+
+        onStatusReceived: {
+            logEvent("STM32", "Статус: " + status + " | " + title, colAccent);
+        }
+
+        onConnectionChanged: {
+            if (audioController.isConnected) {
+                logEvent("Планшет", "MQTT брокер подключен", colAccentGreen);
+            } else {
+                logEvent("Планшет", "Связь с брокером потеряна", "#EF4444");
+            }
+        }
+
         // На случай, если в твоем C++ контроллере уже есть сигнал окончания трека
         onPlaybackFinished: handleTrackFinished()
         onTrackFinished: handleTrackFinished()
+    }
+
+    Component.onCompleted: {
+        syncLibraryWithController(audioController.trackList);
+    }
+
+    function syncLibraryWithController(customTracks) {
+        var tracks = (customTracks !== undefined && customTracks !== null) ? customTracks : audioController.trackList;
+        console.log("[QML] syncLibraryWithController: получено треков = " + (tracks ? tracks.length : 0));
+        if (!tracks || tracks.length === 0) return;
+        libraryModel.clear();
+        for (var i = 0; i < tracks.length; ++i) {
+            var t = tracks[i];
+            var durSec = t.duration ? parseInt(t.duration) : 0;
+            var trackIdx = (t.id !== undefined) ? parseInt(t.id) : i;
+            var tTitle = (t.title && t.title.length > 0) ? t.title : (t.filename || ("Трек " + (trackIdx + 1)));
+            var tArtist = (t.artist && t.artist.length > 0) ? t.artist : "Unknown";
+            libraryModel.append({
+                trackIndex: trackIdx,
+                trackId: "track_" + trackIdx,
+                title: tTitle,
+                artist: tArtist,
+                duration: formatTime(durSec),
+                durationSec: durSec
+            });
+        }
+        logEvent("STM32", "Медиатека SD загружена (" + tracks.length + " треков)", colAccentGreen);
     }
 
     Timer {
@@ -74,11 +123,7 @@ Page {
     // модели данных
     ListModel {
         id: libraryModel
-        ListElement { trackId: "track1"; title: "track1"; artist: "unknown"; duration: "05:40"; durationSec: 340 }
-        ListElement { trackId: "track2"; title: "track2"; artist: "unknown"; duration: "05:40"; durationSec: 340 }
-        ListElement { trackId: "track3"; title: "track3"; artist: "unknown"; duration: "04:12"; durationSec: 252 }
-        ListElement { trackId: "track4"; title: "track4"; artist: "unknown"; duration: "03:55"; durationSec: 235 }
-        ListElement { trackId: "track5"; title: "track5"; artist: "unknown"; duration: "06:18"; durationSec: 378 }
+        // Динамически заполняется из SD-карты через MQTT
     }
 
     ListModel {
@@ -96,7 +141,8 @@ Page {
         var timeStr = (d.getHours()<10?"0":"")+d.getHours() + ":" +
                       (d.getMinutes()<10?"0":"")+d.getMinutes() + ":" +
                       (d.getSeconds()<10?"0":"")+d.getSeconds();
-        eventLogModel.insert(0, { time: timeStr, user: user, action: action, colorTag: tagColor || colAccent });
+        var colStr = tagColor ? ("" + tagColor) : "#2B72EE";
+        eventLogModel.insert(0, { time: timeStr, user: user, action: action, colorTag: colStr });
         if (eventLogModel.count > 30) eventLogModel.remove(30);
     }
 
@@ -118,21 +164,23 @@ Page {
             t = queueModel.get(nextQIdx);
 
             currentQueueId = t.queueId; // обновляем текущий id
-            audioController.selectTrack(t.title, t.artist, t.durationSec);
+            audioController.selectTrack(t.trackIndex !== undefined ? t.trackIndex : 0, t.title, t.artist, t.durationSec);
             logEvent("Планшет", "Следующий из очереди: " + t.title, colAccent);
         }
         else
         {
-            if (libraryModel.count === 0) return;
-            var lIdx = 0;
-            for (var j = 0; j < libraryModel.count; ++j)
+            if (isShuffleActive && libraryModel.count > 0)
             {
-                if (libraryModel.get(j).title === audioController.currentTrackTitle) { lIdx = j; break; }
+                var randIdx = Math.floor(Math.random() * libraryModel.count);
+                var randTrack = libraryModel.get(randIdx);
+                audioController.selectTrack(randTrack.trackIndex !== undefined ? randTrack.trackIndex : randIdx, randTrack.title, randTrack.artist, randTrack.durationSec);
+                logEvent("Планшет", "Случайный трек: " + randTrack.title, colAccent);
             }
-            var nextLIdx = isShuffleActive ? Math.floor(Math.random() * libraryModel.count) : ((lIdx + 1) % libraryModel.count);
-            t = libraryModel.get(nextLIdx);
-            audioController.selectTrack(t.title, t.artist, t.durationSec);
-            logEvent("Планшет", "Следующий: " + t.title, colAccent);
+            else
+            {
+                audioController.nextTrack();
+                logEvent("Планшет", "Следующий трек", colAccent);
+            }
         }
     }
 
@@ -152,20 +200,13 @@ Page {
             t = queueModel.get(prevQIdx);
 
             currentQueueId = t.queueId;
-            audioController.selectTrack(t.title, t.artist, t.durationSec);
+            audioController.selectTrack(t.trackIndex !== undefined ? t.trackIndex : 0, t.title, t.artist, t.durationSec);
             logEvent("Планшет", "Предыдущий из очереди: " + t.title, colAccent);
         }
         else
         {
-            if (libraryModel.count === 0) return;
-            var lIdx = 0;
-            for (var j = 0; j < libraryModel.count; ++j) {
-                if (libraryModel.get(j).title === audioController.currentTrackTitle) { lIdx = j; break; }
-            }
-            var prevLIdx = isShuffleActive ? Math.floor(Math.random() * libraryModel.count) : ((lIdx - 1 + libraryModel.count) % libraryModel.count);
-            t = libraryModel.get(prevLIdx);
-            audioController.selectTrack(t.title, t.artist, t.durationSec);
-            logEvent("Планшет", "Предыдущий: " + t.title, colAccent);
+            audioController.prevTrack();
+            logEvent("Планшет", "Предыдущий трек", colAccent);
         }
     }
 
@@ -205,6 +246,20 @@ Page {
                     anchors { top: parent.top; left: parent.left; margins: 16 }
                 }
 
+                IconButton {
+                    id: btnRefreshLib
+                    icon.source: "image://theme/icon-m-sync"
+                    width: 40; height: 40
+                    anchors {
+                        right: parent.right; rightMargin: 16
+                        verticalCenter: libTitle.verticalCenter
+                    }
+                    onClicked: {
+                        logEvent("Планшет", "Запрос списка треков...", colAccent);
+                        audioController.requestSync();
+                    }
+                }
+
                 Rectangle {
                     id: libLine
                     width: parent.width
@@ -219,12 +274,18 @@ Page {
                     model: libraryModel
                     spacing: 8
 
+                    ViewPlaceholder {
+                        enabled: libraryModel.count === 0
+                        text: "Медиатека пуста"
+                        hintText: "Ожидание загрузки с SD-карты или нажмите кнопку синхронизации"
+                    }
+
                     delegate: BackgroundItem {
                         id: libItem
                         width: parent.width
                         height: 90
-                        // В медиатеке подсвечиваем по названию, чтобы всегда видеть какой трек в целом играет
-                        readonly property bool isCurrent: model.title === audioController.currentTrackTitle
+                        // В медиатеке подсвечиваем по id или названию
+                        readonly property bool isCurrent: (model.trackIndex !== undefined && model.trackIndex === audioController.currentTrackId) || model.title === audioController.currentTrackTitle
 
                         Rectangle {
                             anchors.fill: parent
@@ -257,6 +318,7 @@ Page {
                                     var uniqueId = "q_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
                                     queueModel.append({
                                         queueId: uniqueId,
+                                        trackIndex: model.trackIndex !== undefined ? model.trackIndex : index,
                                         trackId: model.trackId,
                                         title: model.title,
                                         artist: model.artist,
@@ -289,7 +351,7 @@ Page {
                         onClicked: {
                             isPlayingFromQueue = false;
                             currentQueueId = ""; // Сбрасываем ID очереди
-                            audioController.selectTrack(model.title, model.artist, model.durationSec);
+                            audioController.selectTrack(model.trackIndex !== undefined ? model.trackIndex : index, model.title, model.artist, model.durationSec);
                             logEvent("Планшет", "Включил: " + model.title, colAccentGreen);
                         }
                     }
@@ -406,7 +468,7 @@ Page {
                             onClicked: {
                                 isPlayingFromQueue = true;
                                 currentQueueId = model.queueId; // Запоминаем конкретный ID
-                                audioController.selectTrack(model.title, model.artist, model.durationSec);
+                                audioController.selectTrack(model.trackIndex !== undefined ? model.trackIndex : 0, model.title, model.artist, model.durationSec);
                                 logEvent("Планшет", "Запустил из очереди: " + model.title, colAccentGreen);
                             }
 
@@ -485,7 +547,7 @@ Page {
                         text: model.user
                         font.pixelSize: Theme.fontSizeMedium
                         font.bold: true
-                        color: model.colorTag
+                        color: (model.colorTag && model.colorTag.length > 0) ? model.colorTag : colAccent
                         width: 150
                         anchors { left: lTime.right; leftMargin: 16; verticalCenter: parent.verticalCenter }
                     }

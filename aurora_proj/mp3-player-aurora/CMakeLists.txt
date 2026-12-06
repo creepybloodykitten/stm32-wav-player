@@ -1,13 +1,16 @@
 cmake_minimum_required(VERSION 3.5)
 project(ru.template.mp3_player_aurora CXX)
 
-find_package (Qt5 COMPONENTS Core Network Qml Gui Quick LinguistTools REQUIRED)
+find_package (Qt5 COMPONENTS Core Network Qml Gui Quick LinguistTools Sql REQUIRED)
 
 if(NOT TARGET Qt::Core)
     add_library(Qt::Core ALIAS Qt5::Core)
 endif()
 if(NOT TARGET Qt::Network)
     add_library(Qt::Network ALIAS Qt5::Network)
+endif()
+if(NOT TARGET Qt::Sql)
+    add_library(Qt::Sql ALIAS Qt5::Sql)
 endif()
 
 include(FindPkgConfig)
@@ -38,13 +41,14 @@ set(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/share/${PROJECT_NAME}/lib")
 # Настройки сборки qmqtt
 set(qmqtt_SHARED OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-set(qmqtt_SSL OFF CACHE BOOL "" FORCE)
+set(qmqtt_SSL ON CACHE BOOL "" FORCE)
 set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(libs/qmqtt EXCLUDE_FROM_ALL)
 
 add_executable(${PROJECT_NAME} ${SOURCES} ${QmFiles}
-    src/audiocontroller.h src/audiocontroller.cpp)
+    src/audiocontroller.h src/audiocontroller.cpp
+    src/applogger.h src/applogger.cpp)
 target_compile_definitions(${PROJECT_NAME} PRIVATE
     $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:QT_QML_DEBUG>
 )
@@ -57,6 +61,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     ${AURORA_LDFLAGS}
     Qt5::Quick
     Qt5::Network
+    Qt5::Sql
     qmqtt
 )
 

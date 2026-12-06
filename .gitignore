@@ -1,4 +1,6 @@
 secrets.h
+**/secrets.h
+!**/secrets.h.example
 .auroraos-regular-keys/
 Debug/
 Release/
@@ -15,3 +17,4 @@ Drivers/
 STM32F411RETX_FLASH.ld
 STM32F411RETX_RAM.ld
 .cproject
+.vscode
