@@ -1,7 +1,9 @@
 #include <auroraapp.h>
 #include <QtQuick>
 #include <QQmlContext>
+#include <QDebug>
 #include "audiocontroller.h"
+#include "applogger.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -12,8 +14,11 @@
 int main(int argc, char *argv[])
 {
     QScopedPointer<QGuiApplication> application(Aurora::Application::application(argc, argv));
-    application->setOrganizationName(QStringLiteral("ru.auroraos"));
-    application->setApplicationName(QStringLiteral("AudioHub"));
+    application->setOrganizationName(QStringLiteral("ru.template"));
+    application->setApplicationName(QStringLiteral("mp3_player_aurora"));
+
+    AppLogger::init(Aurora::Application::filesDir(false).absolutePath());
+    qInfo() << "[APP] Приложение запущено";
 
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
 
@@ -33,5 +38,8 @@ int main(int argc, char *argv[])
     view->setSource(Aurora::Application::pathTo(QStringLiteral("qml/mp3_player_aurora.qml")));
     view->show();
 
-    return application->exec();
+    const int result = application->exec();
+    qInfo() << "[APP] Приложение завершило работу";
+    AppLogger::shutdown();
+    return result;
 }

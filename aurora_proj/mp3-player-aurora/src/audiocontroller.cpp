@@ -94,6 +94,7 @@ void AudioController::connectToBroker(const QString &host,
 void AudioController::disconnectFromBroker()
 {
     if (m_client && m_client->isConnectedToHost()) {
+        qDebug() << "[MQTT] Отключение от брокера";
         m_client->disconnectFromHost();
     }
 }
@@ -114,7 +115,7 @@ void AudioController::onMqttConnected()
 
 void AudioController::onMqttDisconnected()
 {
-    qDebug() << "[MQTT] Отключено от брокера";
+    qWarning() << "[MQTT] Отключено от брокера";
     emit connectionChanged();
 }
 
@@ -191,6 +192,10 @@ void AudioController::onMqttReceived(const QMQTT::Message &message)
             m_interpolationTimer->stop();
         }
 
+        qDebug().noquote() << QString("[STM32] Статус: %1 | Трек: %2 (%3) | %4/%5с | Громкость: %6%")
+                                  .arg(statusStr, m_currentTitle, m_currentArtist)
+                                  .arg(m_basePositionSec).arg(m_durationSec).arg(m_volume);
+
         emit stateChanged();
         emit positionChanged();
         emit statusReceived(statusStr, m_currentTitle, m_currentArtist, m_volume);
@@ -201,6 +206,7 @@ void AudioController::onMqttReceived(const QMQTT::Message &message)
             m_basePositionSec = reportedSec;
             m_displayPositionSec = reportedSec;
             m_lastSyncTimestamp = QDateTime::currentMSecsSinceEpoch();
+            qDebug() << "[STM32] Heartbeat корректировка позиции:" << reportedSec << "с";
             emit positionChanged();
         }
     }
@@ -224,6 +230,7 @@ void AudioController::onMqttReceived(const QMQTT::Message &message)
             }
         }
         qDebug() << "[MQTT] Треклист распарсен в AudioController. Количество треков:" << m_trackList.size();
+
         emit trackListChanged();
         emit trackListReceived(m_trackList);
     }
@@ -382,7 +389,10 @@ void AudioController::moveQueueItem(int fromIndex, int toIndex)
 
 void AudioController::sendMqttCommand(const QString &cmd, const QVariantMap &params)
 {
-    if (!isConnected()) return;
+    if (!isConnected()) {
+        qWarning() << "[COMMAND] MQTT не подключен, команда пропущена:" << cmd;
+        return;
+    }
 
     QJsonObject obj;
     obj["cmd"] = cmd;
@@ -393,11 +403,12 @@ void AudioController::sendMqttCommand(const QString &cmd, const QVariantMap &par
         obj[it.key()] = QJsonValue::fromVariant(it.value());
     }
 
-    QJsonDocument doc(obj);
+    const QByteArray payload = QJsonDocument(obj).toJson(QJsonDocument::Compact);
     QMQTT::Message msg;
     msg.setTopic("stm32/player/cmd");
-    msg.setPayload(doc.toJson(QJsonDocument::Compact));
+    msg.setPayload(payload);
     msg.setQos(1);
 
+    qDebug().noquote() << "[COMMAND]" << cmd << payload;
     m_client->publish(msg);
 }
